@@ -5,7 +5,7 @@ import random
 from pathlib import Path
 
 # Paths
-PROJECT_ROOT = Path(r"D:\TechGlobal_Major\AI-Traffic-Flow-Optimization")
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 VEHICLE_COUNTS_CSV = PROJECT_ROOT / "results" / "detection" / "vehicle_counts.csv"
 OUTPUT_DIR = PROJECT_ROOT / "results" / "signal_simulation"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)

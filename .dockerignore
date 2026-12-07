@@ -1,0 +1,23 @@
+# Ignore local environments, secrets, and gitignored heavy assets during Docker builds
+.git/
+.env
+.env.*
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+frontend/
+node_modules/
+dataset/
+models/
+results/
+runs/
+scratch/
+*.zip
+*.pt
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.log

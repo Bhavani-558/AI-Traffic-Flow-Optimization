@@ -1,0 +1,38 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    YOLO_CONFIG_DIR=/tmp/ultralytics
+
+WORKDIR /app
+
+# Install FFmpeg for H.264 video transcoding and required runtime libraries for OpenCV/PyTorch
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    libgl1 \
+    libglib2.0-0 \
+    libsm6 \
+    libxext6 \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+
+# Install CPU-only PyTorch & torchvision and project dependencies, then keep only opencv-python-headless
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir torch==2.15.0+cpu torchvision==0.29.2+cpu --index-url https://download.pytorch.org/whl/cpu \
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless==5.0.0.93
+
+# Copy backend and source modules
+COPY backend ./backend
+COPY src ./src
+
+# Ensure runtime directories exist (override via UPLOADS_DIR / DETECTIONS_DIR when mounting a disk)
+RUN mkdir -p /app/results/uploads /app/results/detections /app/results/final_demo /app/dataset/raw_videos/Dataset /app/models /tmp/ultralytics
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "uvicorn backend.app:app --host 0.0.0.0 --port ${PORT:-8000}"]

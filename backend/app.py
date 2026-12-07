@@ -23,12 +23,38 @@ try:
 except ImportError:
     multipart = None
 
-project_root = Path(r"D:\TechGlobal_Major\AI-Traffic-Flow-Optimization")
+def _resolve_dir_env(var_name: str, default_path: Path) -> Path:
+    raw = os.getenv(var_name, "").strip()
+    return Path(raw).expanduser() if raw else default_path
+
+
+def _parse_cors_origins() -> list[str]:
+    default_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5174",
+        "http://localhost:5174",
+    ]
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if not raw:
+        return default_origins
+    origins: list[str] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip().rstrip("/")
+        if not cleaned:
+            continue
+        if "://" not in cleaned and cleaned != "*":
+            cleaned = f"https://{cleaned}"
+        if cleaned not in origins:
+            origins.append(cleaned)
+    return origins or default_origins
+
+
+project_root = Path(__file__).resolve().parents[1]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
 # Set YOLO_CONFIG_DIR before importing Ultralytics / vehicle_detection
-yolo_config_dir = project_root / "results" / "ultralytics_config"
+yolo_config_dir = _resolve_dir_env("YOLO_CONFIG_DIR", project_root / "results" / "ultralytics_config")
 yolo_config_dir.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("YOLO_CONFIG_DIR", str(yolo_config_dir))
 
@@ -55,26 +81,29 @@ app = FastAPI(title="AI Traffic Flow Optimization API")
 # and serve detection output (annotated frames) via static files.
 
 # Directory containing the three raw sample videos
-sample_videos_dir = project_root / "dataset" / "raw_videos" / "Dataset"
+sample_videos_dir = _resolve_dir_env("SAMPLE_VIDEOS_DIR", project_root / "dataset" / "raw_videos" / "Dataset")
+sample_videos_dir.mkdir(parents=True, exist_ok=True)
 
 # Directory where detection job outputs (frames, annotated images) will be stored
-# Re‑use the existing results/detections folder; create if missing.
-job_outputs_dir = project_root / "results" / "detections"
-if not job_outputs_dir.is_dir():
-    job_outputs_dir.mkdir(parents=True, exist_ok=True)
+# Re-use the existing results/detections folder (or configured DETECTIONS_DIR); create if missing.
+job_outputs_dir = _resolve_dir_env("DETECTIONS_DIR", project_root / "results" / "detections")
+job_outputs_dir.mkdir(parents=True, exist_ok=True)
+
+# Directory where uploaded videos are stored
+uploads_dir = _resolve_dir_env("UPLOADS_DIR", project_root / "results" / "uploads")
+uploads_dir.mkdir(parents=True, exist_ok=True)
 
 # Expose the detection output folder as static files under /detection_output
 app.mount("/detection_output", StaticFiles(directory=str(job_outputs_dir)), name="detection_output")
 
-# CORS for React dev server
+# CORS for frontend dev server and configured deployment origins
+cors_origins = _parse_cors_origins()
+cors_origin_regex = os.getenv("CORS_ORIGIN_REGEX", "").strip() or None
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5174",
-        "http://localhost:5174",
-    ],
-    allow_credentials=True,
+    allow_origins=cors_origins,
+    allow_origin_regex=cors_origin_regex,
+    allow_credentials=("*" not in cors_origins),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -250,12 +279,11 @@ async def upload_video(file: UploadFile = File(...)):
     MAX_SIZE = 200 * 1024 * 1024  # bytes
 
     # Prepare upload directory
-    upload_dir = project_root / "results" / "uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir.mkdir(parents=True, exist_ok=True)
 
     # Generate a unique filename to avoid overwrites
     unique_name = f"{uuid.uuid4().hex}{ext}"
-    dest_path = upload_dir / unique_name
+    dest_path = uploads_dir / unique_name
 
     total_bytes = 0
     try:
@@ -341,7 +369,7 @@ def _resolve_detection_video(source_type: str, filename: str) -> Path:
                 status_code=400,
                 detail="Invalid uploaded video format. Allowed: .mp4, .avi, .mov, .mkv",
             )
-        uploads_root = (project_root / "results" / "uploads").resolve()
+        uploads_root = uploads_dir.resolve()
         target = (uploads_root / safe_name).resolve()
         if target.parent != uploads_root or not target.is_file():
             raise HTTPException(status_code=404, detail=f"Uploaded video not found: {safe_name}")

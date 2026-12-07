@@ -19,9 +19,15 @@ import cv2
 from .tracker import BaseTracker, CountingLine, Detection, IoUCentroidTracker, TrackedVehicle
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "best.pt"
-DEFAULT_DETECTIONS_DIR = PROJECT_ROOT / "results" / "detections"
-DEFAULT_YOLO_CONFIG_DIR = PROJECT_ROOT / "results" / "ultralytics_config"
+DEFAULT_MODEL_PATH = Path(
+    os.getenv("YOLO_MODEL_PATH", "").strip() or (PROJECT_ROOT / "models" / "best.pt")
+)
+DEFAULT_DETECTIONS_DIR = Path(
+    os.getenv("DETECTIONS_DIR", "").strip() or (PROJECT_ROOT / "results" / "detections")
+)
+DEFAULT_YOLO_CONFIG_DIR = Path(
+    os.getenv("YOLO_CONFIG_DIR", "").strip() or (PROJECT_ROOT / "results" / "ultralytics_config")
+)
 
 # Must be set before importing ultralytics to avoid AppData permission errors on Windows.
 DEFAULT_YOLO_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -65,17 +71,18 @@ def get_model(model_path: Optional[Path | str] = None) -> YOLO:
 
 
 def _resolve_ffmpeg() -> str:
-    """Locate the FFmpeg binary on PATH or fallback WinGet install location."""
+    """Locate the FFmpeg binary from FFMPEG_BINARY, PATH, or standard Linux locations."""
+    env_bin = os.getenv("FFMPEG_BINARY", "").strip()
+    if env_bin:
+        resolved = shutil.which(env_bin) or (env_bin if Path(env_bin).is_file() else None)
+        if resolved:
+            return str(resolved)
     found = shutil.which("ffmpeg")
     if found:
         return found
-    fallback = Path(
-        r"C:\Users\Dell_PC\AppData\Local\Microsoft\WinGet\Packages"
-        r"\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe"
-        r"\ffmpeg-9.1-full_build-shared\bin\ffmpeg.exe"
-    )
-    if fallback.is_file():
-        return str(fallback)
+    for candidate in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(candidate).is_file():
+            return candidate
     raise FileNotFoundError("ffmpeg executable not found on PATH.")
 
 
