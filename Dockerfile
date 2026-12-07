@@ -26,12 +26,14 @@ RUN pip install --upgrade pip \
     && pip uninstall -y opencv-python \
     && pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless==5.0.0.93
 
-# Copy backend and source modules
+# Copy backend, source modules, trained YOLO model, and three sample videos
 COPY backend ./backend
 COPY src ./src
+COPY models/best.pt /app/models/best.pt
+COPY dataset/raw_videos/Dataset/day.mp4 dataset/raw_videos/Dataset/night.mp4 dataset/raw_videos/Dataset/rain.mp4 /app/dataset/raw_videos/Dataset/
 
 # Ensure runtime directories exist (override via UPLOADS_DIR / DETECTIONS_DIR when mounting a disk)
-RUN mkdir -p /app/results/uploads /app/results/detections /app/results/final_demo /app/dataset/raw_videos/Dataset /app/models /tmp/ultralytics
+RUN mkdir -p /app/results/uploads /app/results/detections /app/results/final_demo /tmp/ultralytics
 
 EXPOSE 8000
 

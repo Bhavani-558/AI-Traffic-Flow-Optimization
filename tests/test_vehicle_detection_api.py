@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -22,6 +24,12 @@ from backend.app import (  # noqa: E402
     _run_detection_job,
     app,
     job_outputs_dir,
+    sample_videos_dir,
+)
+from src.vehicle_detection.detector import (  # noqa: E402
+    DEFAULT_MODEL_PATH,
+    get_model,
+    resolve_model_path,
 )
 
 
@@ -215,6 +223,25 @@ class VehicleDetectionAPITests(unittest.TestCase):
         self.assertEqual(status_data["status"], "completed")
         self.assertEqual(status_data["summary"]["settings"]["frame_stride"], 3)
         self.assertEqual(status_data["summary"]["video_info"]["total_frames"], 6)
+
+    def test_sample_videos_discovery_all_three(self) -> None:
+        resp = self.client.get("/api/sample-videos")
+        self.assertEqual(resp.status_code, 200)
+        videos = resp.json().get("videos", [])
+        by_filename = {item["filename"]: item for item in videos}
+        self.assertEqual(set(by_filename.keys()), {"day.mp4", "night.mp4", "rain.mp4"})
+        for fname in ("day.mp4", "night.mp4", "rain.mp4"):
+            self.assertTrue((sample_videos_dir / fname).is_file())
+            self.assertEqual(by_filename[fname]["url"], f"/api/sample-video/{fname}")
+
+    def test_model_path_resolution_and_missing_error(self) -> None:
+        self.assertTrue(DEFAULT_MODEL_PATH.is_file())
+        self.assertEqual(DEFAULT_MODEL_PATH.name, "best.pt")
+
+        with patch.dict(os.environ, {"YOLO_MODEL_PATH": "/custom/models/best.pt"}):
+            self.assertEqual(resolve_model_path(), Path("/custom/models/best.pt"))
+            with self.assertRaises(FileNotFoundError):
+                get_model()
 
 
 if __name__ == "__main__":

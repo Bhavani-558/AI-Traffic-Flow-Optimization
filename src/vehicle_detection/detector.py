@@ -58,9 +58,19 @@ _CLASS_PALETTE: List[Tuple[int, int, int]] = [
 ProgressCallback = Callable[[float, int, int, int], None]
 
 
+def resolve_model_path(model_path: Optional[Path | str] = None) -> Path:
+    """Resolve explicit model_path, YOLO_MODEL_PATH env var, or default models/best.pt."""
+    if model_path:
+        return Path(model_path).expanduser()
+    env_path = os.getenv("YOLO_MODEL_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return DEFAULT_MODEL_PATH
+
+
 def get_model(model_path: Optional[Path | str] = None) -> YOLO:
     """Load and cache the YOLO11s model thread-safely."""
-    resolved = Path(model_path) if model_path else DEFAULT_MODEL_PATH
+    resolved = resolve_model_path(model_path)
     if not resolved.is_file():
         raise FileNotFoundError(f"YOLO model file not found: {resolved}")
     key = str(resolved.resolve())
@@ -189,7 +199,7 @@ class VehicleDetector:
         imgsz: int = 640,
         max_output_width: int = 1280,
     ) -> None:
-        self.model_path = Path(model_path) if model_path else DEFAULT_MODEL_PATH
+        self.model_path = resolve_model_path(model_path)
         self.conf = conf
         self.iou = iou
         self.imgsz = imgsz

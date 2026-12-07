@@ -54,3 +54,18 @@ Thumbs.db
 # Local backups and tool settings
 *.bak
 yolo_config/Ultralytics/settings.json
+
+# Allow only the deployed inference model and three sample videos for Render builds
+!models/
+models/*
+!models/best.pt
+
+!dataset/
+dataset/*
+!dataset/raw_videos/
+dataset/raw_videos/*
+!dataset/raw_videos/Dataset/
+dataset/raw_videos/Dataset/*
+!dataset/raw_videos/Dataset/day.mp4
+!dataset/raw_videos/Dataset/night.mp4
+!dataset/raw_videos/Dataset/rain.mp4

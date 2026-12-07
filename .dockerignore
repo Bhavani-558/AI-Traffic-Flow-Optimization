@@ -1,4 +1,4 @@
-# Ignore local environments, secrets, and gitignored heavy assets during Docker builds
+# Ignore local environments, secrets, frontend build, and non-runtime assets
 .git/
 .env
 .env.*
@@ -9,8 +9,6 @@ __pycache__/
 .pytest_cache/
 frontend/
 node_modules/
-dataset/
-models/
 results/
 runs/
 scratch/
@@ -21,3 +19,16 @@ scratch/
 *.mov
 *.mkv
 *.log
+
+# Include ONLY the trained inference model and the three required sample videos
+models/*
+!models/best.pt
+
+dataset/*
+!dataset/raw_videos
+dataset/raw_videos/*
+!dataset/raw_videos/Dataset
+dataset/raw_videos/Dataset/*
+!dataset/raw_videos/Dataset/day.mp4
+!dataset/raw_videos/Dataset/night.mp4
+!dataset/raw_videos/Dataset/rain.mp4

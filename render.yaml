@@ -11,6 +11,10 @@ services:
         sync: false
       - key: YOLO_CONFIG_DIR
         value: /tmp/ultralytics
+      - key: YOLO_MODEL_PATH
+        value: /app/models/best.pt
+      - key: SAMPLE_VIDEOS_DIR
+        value: /app/dataset/raw_videos/Dataset
       - key: UPLOADS_DIR
         value: /app/results/uploads
       - key: DETECTIONS_DIR
