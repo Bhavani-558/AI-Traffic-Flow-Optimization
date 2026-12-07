@@ -1,0 +1,56 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend dependencies and builds
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+build/
+.vite/
+
+# Datasets and training archives
+dataset/
+*.zip
+*.7z
+*.rar
+
+# Model weights and exported models
+*.pt
+*.pth
+*.onnx
+*.engine
+*.tflite
+
+# Videos and generated media
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+
+# Generated results and experiments
+results/
+runs/
+scratch/
+
+# Logs and temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Local backups and tool settings
+*.bak
+yolo_config/Ultralytics/settings.json
