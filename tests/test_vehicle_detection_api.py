@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import cv2
 import numpy as np
+import torch
+import yaml
 from fastapi.testclient import TestClient
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -27,9 +32,14 @@ from backend.app import (  # noqa: E402
     sample_videos_dir,
 )
 from src.vehicle_detection.detector import (  # noqa: E402
+    DEFAULT_FFMPEG_TIMEOUT_SECONDS,
+    DEFAULT_MAX_DETECTION_FRAMES,
     DEFAULT_MODEL_PATH,
+    VehicleDetector,
+    _run_ffmpeg,
     get_model,
     resolve_model_path,
+    transcode_to_h264,
 )
 
 
@@ -242,6 +252,294 @@ class VehicleDetectionAPITests(unittest.TestCase):
             self.assertEqual(resolve_model_path(), Path("/custom/models/best.pt"))
             with self.assertRaises(FileNotFoundError):
                 get_model()
+
+    def test_detector_cpu_inference_mode_and_configurable_limits(self) -> None:
+        detector = VehicleDetector(imgsz=320, max_output_width=640, max_frames=4, device="cpu")
+        observed_calls: list[dict[str, object]] = []
+        orig_predict = detector.model.predict
+
+        def spy_predict(*args, **kwargs):
+            observed_calls.append(
+                {
+                    "device": kwargs.get("device"),
+                    "imgsz": kwargs.get("imgsz"),
+                    "inference_mode": torch.is_inference_mode_enabled(),
+                    "source_shape": kwargs["source"].shape,
+                }
+            )
+            return orig_predict(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            tmp_mp4 = tmp_path / "hd_test.mp4"
+            writer = cv2.VideoWriter(
+                str(tmp_mp4),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (1280, 720),
+            )
+            for _ in range(8):
+                writer.write(np.zeros((720, 1280, 3), dtype=np.uint8))
+            writer.release()
+
+            with patch.object(detector.model, "predict", side_effect=spy_predict):
+                summary = detector.process_video(
+                    tmp_mp4,
+                    output_dir=tmp_path / "out",
+                    job_id="test_mem_cfg",
+                    frame_stride=2,
+                )
+
+            self.assertEqual(summary["settings"]["device"], "cpu")
+            self.assertEqual(summary["settings"]["imgsz"], 320)
+            self.assertEqual(summary["settings"]["max_output_width"], 640)
+            self.assertEqual(summary["video_info"]["original_resolution"], "1280x720")
+            self.assertEqual(summary["video_info"]["output_resolution"], "640x360")
+            self.assertEqual(summary["video_info"]["total_frames"], 4)
+            self.assertEqual(summary["video_info"]["processed_frames"], 2)
+            self.assertTrue((tmp_path / "out" / "counts.csv").is_file())
+            self.assertTrue((tmp_path / "out" / "annotated.mp4").is_file())
+
+        self.assertEqual(len(observed_calls), 2)
+        for call in observed_calls:
+            self.assertEqual(call["device"], "cpu")
+            self.assertEqual(call["imgsz"], 320)
+            self.assertTrue(call["inference_mode"])
+            self.assertEqual(call["source_shape"], (360, 640, 3))
+
+    def test_concurrent_detection_limit_and_serialization(self) -> None:
+        busy_id = "test_busy_job"
+        with _JOBS_LOCK:
+            _DETECTION_JOBS[busy_id] = {"job_id": busy_id, "status": "processing"}
+        try:
+            with patch.dict(os.environ, {"MAX_PENDING_DETECTION_JOBS": "1"}):
+                resp = self.client.post(
+                    "/api/vehicle-detection/run",
+                    json={"source_type": "sample", "filename": "rain.mp4"},
+                )
+            self.assertEqual(resp.status_code, 429)
+        finally:
+            with _JOBS_LOCK:
+                _DETECTION_JOBS.pop(busy_id, None)
+
+        state = {"active": 0, "max_active": 0}
+        state_lock = threading.Lock()
+
+        def fake_process_video(**kwargs):
+            with state_lock:
+                state["active"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                time.sleep(0.05)
+                return {
+                    "job_id": kwargs["job_id"],
+                    "source_video": "rain.mp4",
+                    "counts": {"total_unique_vehicles": 0},
+                    "video_info": {"total_frames": 1},
+                }
+            finally:
+                with state_lock:
+                    state["active"] -= 1
+
+        j1, j2 = "serial_job_1", "serial_job_2"
+        with _JOBS_LOCK:
+            _DETECTION_JOBS[j1] = {"job_id": j1, "status": "queued"}
+            _DETECTION_JOBS[j2] = {"job_id": j2, "status": "queued"}
+        try:
+            with patch("backend.app.process_video", side_effect=fake_process_video):
+                t1 = threading.Thread(target=_run_detection_job, args=(j1, Path("rain.mp4"), 0.25, 2))
+                t2 = threading.Thread(target=_run_detection_job, args=(j2, Path("rain.mp4"), 0.25, 2))
+                t1.start()
+                t2.start()
+                t1.join(timeout=5)
+                t2.join(timeout=5)
+            self.assertEqual(state["max_active"], 1)
+            with _JOBS_LOCK:
+                self.assertEqual(_DETECTION_JOBS[j1]["status"], "completed")
+                self.assertEqual(_DETECTION_JOBS[j2]["status"], "completed")
+        finally:
+            with _JOBS_LOCK:
+                _DETECTION_JOBS.pop(j1, None)
+                _DETECTION_JOBS.pop(j2, None)
+
+    def test_prescale_failure_fails_closed_without_reopening_original(self) -> None:
+        detector = VehicleDetector(imgsz=320, max_output_width=640, device="cpu")
+        real_vc = cv2.VideoCapture
+        opened_paths: list[str] = []
+
+        def spy_vc(path_arg, *args, **kwargs):
+            opened_paths.append(str(path_arg))
+            return real_vc(path_arg, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            oversized_mp4 = tmp_path / "oversized_4k_mock.mp4"
+            writer = cv2.VideoWriter(
+                str(oversized_mp4),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (1280, 720),
+            )
+            for _ in range(4):
+                writer.write(np.zeros((720, 1280, 3), dtype=np.uint8))
+            writer.release()
+
+            out_dir = tmp_path / "out_fail"
+            with (
+                patch("src.vehicle_detection.detector.cv2.VideoCapture", side_effect=spy_vc),
+                patch(
+                    "src.vehicle_detection.detector._prescale_video_input",
+                    side_effect=RuntimeError("simulated prescale failure"),
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    detector.process_video(oversized_mp4, output_dir=out_dir, job_id="fail_prescale")
+
+            self.assertIn("Pre-scaling oversized video", str(ctx.exception))
+            self.assertEqual(opened_paths, [str(oversized_mp4)])
+            self.assertFalse((out_dir / "_prescaled_input.mp4").exists())
+            self.assertFalse((out_dir / "_annotated_raw.mp4").exists())
+            self.assertFalse((out_dir / "counts.csv").exists())
+
+            # Non-oversized video must bypass _prescale_video_input cleanly.
+            small_mp4 = tmp_path / "small.mp4"
+            writer_sm = cv2.VideoWriter(
+                str(small_mp4),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (320, 240),
+            )
+            for _ in range(4):
+                writer_sm.write(np.zeros((240, 320, 3), dtype=np.uint8))
+            writer_sm.release()
+
+            with patch(
+                "src.vehicle_detection.detector._prescale_video_input",
+                side_effect=AssertionError("should not prescale small video"),
+            ):
+                sm_summary = detector.process_video(
+                    small_mp4, output_dir=tmp_path / "out_small", job_id="ok_small"
+                )
+            self.assertEqual(sm_summary["video_info"]["total_frames"], 4)
+
+    def test_ffmpeg_timeout_handling_and_cleanup(self) -> None:
+        self.assertEqual(DEFAULT_FFMPEG_TIMEOUT_SECONDS, 300)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            in_mp4 = tmp_path / "in.mp4"
+            out_mp4 = tmp_path / "out.mp4"
+            in_mp4.write_bytes(b"0")
+            out_mp4.write_bytes(b"partial")
+
+            with (
+                patch.dict(os.environ, {"FFMPEG_TIMEOUT_SECONDS": "7"}),
+                patch(
+                    "src.vehicle_detection.detector.subprocess.run",
+                    side_effect=subprocess.TimeoutExpired(cmd="ffmpeg", timeout=7),
+                ) as mock_run,
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    transcode_to_h264(in_mp4, out_mp4)
+                self.assertIn("timed out after 7s", str(ctx.exception))
+                self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 7)
+                self.assertFalse(out_mp4.exists())
+
+            # Real subprocess timeout test verifying process termination & cleanup
+            out_mp4.write_bytes(b"partial_real")
+            with self.assertRaises(RuntimeError) as ctx_real:
+                _run_ffmpeg(
+                    [sys.executable, "-c", "import time; time.sleep(5)"],
+                    out_mp4,
+                    label="real timeout probe",
+                    timeout_seconds=1,
+                )
+            self.assertIn("timed out after 1s", str(ctx_real.exception))
+            self.assertFalse(out_mp4.exists())
+
+    def test_failed_transcode_cleans_up_raw_and_incomplete_csv(self) -> None:
+        detector = VehicleDetector(imgsz=320, max_output_width=640, device="cpu")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            vid_mp4 = tmp_path / "tiny.mp4"
+            writer = cv2.VideoWriter(
+                str(vid_mp4),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (320, 240),
+            )
+            for _ in range(4):
+                writer.write(np.zeros((240, 320, 3), dtype=np.uint8))
+            writer.release()
+
+            out_dir = tmp_path / "out_transcode_fail"
+
+            def failing_transcode(inp: Path, outp: Path, **kwargs):
+                outp.write_bytes(b"corrupt_partial")
+                raise RuntimeError("simulated h264 error")
+
+            with patch("src.vehicle_detection.detector.transcode_to_h264", side_effect=failing_transcode):
+                with self.assertRaises(RuntimeError) as ctx:
+                    detector.process_video(vid_mp4, output_dir=out_dir, job_id="fail_h264")
+
+            self.assertIn("simulated h264 error", str(ctx.exception))
+            self.assertFalse((out_dir / "_annotated_raw.mp4").exists())
+            self.assertFalse((out_dir / "counts.csv").exists())
+            self.assertFalse((out_dir / "annotated.mp4").exists())
+
+    def test_render_frame_limit_and_sample_videos_end_to_end(self) -> None:
+        self.assertEqual(DEFAULT_MAX_DETECTION_FRAMES, 0)
+        render_cfg = yaml.safe_load((PROJECT_ROOT / "render.yaml").read_text(encoding="utf-8"))
+        backend_svc = next(s for s in render_cfg["services"] if s["name"] == "ai-traffic-backend")
+        env_map = {item["key"]: item.get("value") for item in backend_svc["envVars"]}
+        self.assertEqual(env_map.get("MAX_DETECTION_FRAMES"), "450")
+
+        # Verify MAX_DETECTION_FRAMES caps both pre-scale and OpenCV processing cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            hd_mp4 = tmp_path / "hd8.mp4"
+            writer = cv2.VideoWriter(
+                str(hd_mp4),
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                10.0,
+                (1280, 720),
+            )
+            for _ in range(8):
+                writer.write(np.zeros((720, 1280, 3), dtype=np.uint8))
+            writer.release()
+
+            with patch.dict(os.environ, {"MAX_DETECTION_FRAMES": "3", "MAX_OUTPUT_WIDTH": "640", "YOLO_IMGSZ": "320"}):
+                detector = VehicleDetector(device="cpu")
+                cap_summary = detector.process_video(
+                    hd_mp4, output_dir=tmp_path / "out_cap", job_id="cap_3", frame_stride=2
+                )
+            self.assertEqual(cap_summary["video_info"]["total_frames"], 3)
+            self.assertEqual(cap_summary["video_info"]["processed_frames"], 2)
+
+        # Verify all three bundled sample videos run end-to-end completely under MAX_DETECTION_FRAMES=450
+        # Note: night.mp4 reports CAP_PROP_FRAME_COUNT=352 in container metadata but contains 351 decodable frames.
+        expected_frames = {"day.mp4": 149, "rain.mp4": 194, "night.mp4": 351}
+        with patch.dict(
+            os.environ,
+            {
+                "MAX_DETECTION_FRAMES": "450",
+                "MAX_OUTPUT_WIDTH": "768",
+                "YOLO_IMGSZ": "416",
+            },
+        ):
+            for fname, exp_count in expected_frames.items():
+                run_resp = self.client.post(
+                    "/api/vehicle-detection/run",
+                    json={"source_type": "sample", "filename": fname},
+                )
+                self.assertEqual(run_resp.status_code, 200, f"Failed queuing {fname}")
+                job_id = run_resp.json()["job_id"]
+                self.created_job_dirs.append(job_outputs_dir / job_id)
+                status_data = self.client.get(f"/api/vehicle-detection/status/{job_id}").json()
+                self.assertEqual(status_data["status"], "completed", f"Job failed for {fname}: {status_data}")
+                self.assertEqual(status_data["summary"]["video_info"]["total_frames"], exp_count)
+                self.assertTrue((job_outputs_dir / job_id / "annotated.mp4").is_file())
+                self.assertTrue((job_outputs_dir / job_id / "counts.csv").is_file())
 
 
 if __name__ == "__main__":

@@ -23,6 +23,28 @@ services:
         sync: false
       - key: CORS_ORIGIN_REGEX
         value: ^https://ai-traffic-frontend(?:-[a-z0-9]+)?\.onrender\.com$
+      - key: YOLO_IMGSZ
+        value: "416"
+      - key: MAX_OUTPUT_WIDTH
+        value: "768"
+      - key: MAX_DETECTION_FRAMES
+        value: "450"
+      - key: MAX_PENDING_DETECTION_JOBS
+        value: "1"
+      - key: MAX_UPLOAD_MB
+        value: "50"
+      - key: TORCH_NUM_THREADS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: FFMPEG_PRESET
+        value: veryfast
+      - key: FFMPEG_THREADS
+        value: "1"
 
   - type: web
     name: ai-traffic-frontend

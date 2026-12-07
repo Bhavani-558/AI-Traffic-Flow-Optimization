@@ -1,5 +1,6 @@
 
 import csv
+import gc
 import json
 import math
 import os
@@ -28,6 +29,17 @@ def _resolve_dir_env(var_name: str, default_path: Path) -> Path:
     return Path(raw).expanduser() if raw else default_path
 
 
+def _env_positive_int(var_name: str, default: int) -> int:
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
 def _parse_cors_origins() -> list[str]:
     default_origins = [
         "http://localhost:5173",
@@ -53,10 +65,14 @@ project_root = Path(__file__).resolve().parents[1]
 if str(project_root) not in sys.path:
     sys.path.insert(0, str(project_root))
 
-# Set YOLO_CONFIG_DIR before importing Ultralytics / vehicle_detection
+# Set YOLO_CONFIG_DIR and conservative CPU thread defaults before importing Ultralytics / torch
 yolo_config_dir = _resolve_dir_env("YOLO_CONFIG_DIR", project_root / "results" / "ultralytics_config")
 yolo_config_dir.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("YOLO_CONFIG_DIR", str(yolo_config_dir))
+_default_torch_threads = str(_env_positive_int("TORCH_NUM_THREADS", 2))
+os.environ.setdefault("OMP_NUM_THREADS", _default_torch_threads)
+os.environ.setdefault("MKL_NUM_THREADS", _default_torch_threads)
+os.environ.setdefault("OPENBLAS_NUM_THREADS", _default_torch_threads)
 
 from src.traffic_analysis import (  # noqa: E402
     InvalidJobIdError,
@@ -275,8 +291,9 @@ async def upload_video(file: UploadFile = File(...)):
     if ext not in allowed_exts:
         raise HTTPException(status_code=400, detail="Invalid video format. Allowed: .mp4, .avi, .mov, .mkv")
 
-    # Maximum allowed size: 200 MB
-    MAX_SIZE = 200 * 1024 * 1024  # bytes
+    # Maximum allowed upload size (default 200 MB, overridable via MAX_UPLOAD_MB)
+    max_upload_mb = _env_positive_int("MAX_UPLOAD_MB", 200)
+    MAX_SIZE = max_upload_mb * 1024 * 1024  # bytes
 
     # Prepare upload directory
     uploads_dir.mkdir(parents=True, exist_ok=True)
@@ -299,7 +316,7 @@ async def upload_video(file: UploadFile = File(...)):
                     dest_path.unlink(missing_ok=True)
                     raise HTTPException(
                         status_code=413,
-                        detail="File too large. Maximum size is 200 MB.",
+                        detail=f"File too large. Maximum size is {max_upload_mb} MB.",
                     )
                 out_file.write(chunk)
     finally:
@@ -326,8 +343,28 @@ ALLOWED_SAMPLE_VIDEOS = {"day.mp4", "night.mp4", "rain.mp4"}
 ALLOWED_UPLOAD_EXTS = {".mp4", ".avi", ".mov", ".mkv"}
 _JOB_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
+DEFAULT_MAX_PENDING_JOBS = 2
+DEFAULT_MAX_JOB_HISTORY = 25
+
 _JOBS_LOCK = threading.Lock()
+# Serialize video inference + FFmpeg transcoding so simultaneous requests cannot spike RAM.
+_INFERENCE_LOCK = threading.Lock()
 _DETECTION_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _prune_finished_jobs_locked() -> None:
+    """Keep bounded in-memory job records (completed jobs remain readable via summary.json)."""
+    max_history = _env_positive_int("MAX_JOB_HISTORY", DEFAULT_MAX_JOB_HISTORY)
+    if len(_DETECTION_JOBS) <= max_history:
+        return
+    finished_keys = [
+        jid
+        for jid, rec in _DETECTION_JOBS.items()
+        if rec.get("status") in ("completed", "failed")
+    ]
+    excess = len(_DETECTION_JOBS) - max_history
+    for jid in finished_keys[:excess]:
+        _DETECTION_JOBS.pop(jid, None)
 
 
 class VehicleDetectionRunRequest(BaseModel):
@@ -391,8 +428,6 @@ def _run_detection_job(
     confidence: float,
     frame_stride: int,
 ) -> None:
-    _update_job(job_id, status="processing", progress=1.0)
-
     def on_progress(pct: float, current_frame: int, total_frames: int, unique_count: int) -> None:
         _update_job(
             job_id,
@@ -403,31 +438,35 @@ def _run_detection_job(
             unique_vehicles_so_far=int(unique_count),
         )
 
-    try:
-        summary = process_video(
-            video_path=video_path,
-            output_dir=job_outputs_dir / job_id,
-            job_id=job_id,
-            frame_stride=frame_stride,
-            conf=confidence,
-            progress_callback=on_progress,
-        )
-        _update_job(
-            job_id,
-            status="completed",
-            progress=100.0,
-            summary=summary,
-            annotated_video_url=f"/detection_output/{job_id}/annotated.mp4",
-            counts_csv_url=f"/detection_output/{job_id}/counts.csv",
-            summary_json_url=f"/detection_output/{job_id}/summary.json",
-            error=None,
-        )
-    except Exception as exc:
-        _update_job(
-            job_id,
-            status="failed",
-            error=str(exc),
-        )
+    with _INFERENCE_LOCK:
+        _update_job(job_id, status="processing", progress=1.0)
+        try:
+            summary = process_video(
+                video_path=video_path,
+                output_dir=job_outputs_dir / job_id,
+                job_id=job_id,
+                frame_stride=frame_stride,
+                conf=confidence,
+                progress_callback=on_progress,
+            )
+            _update_job(
+                job_id,
+                status="completed",
+                progress=100.0,
+                summary=summary,
+                annotated_video_url=f"/detection_output/{job_id}/annotated.mp4",
+                counts_csv_url=f"/detection_output/{job_id}/counts.csv",
+                summary_json_url=f"/detection_output/{job_id}/summary.json",
+                error=None,
+            )
+        except Exception as exc:
+            _update_job(
+                job_id,
+                status="failed",
+                error=str(exc),
+            )
+        finally:
+            gc.collect()
 
 
 @app.post("/api/vehicle-detection/run")
@@ -460,8 +499,20 @@ def run_vehicle_detection(
         "summary_json_url": None,
     }
 
+    max_pending = _env_positive_int("MAX_PENDING_DETECTION_JOBS", DEFAULT_MAX_PENDING_JOBS)
     with _JOBS_LOCK:
+        active_jobs = sum(
+            1
+            for rec in _DETECTION_JOBS.values()
+            if rec.get("status") in ("queued", "processing")
+        )
+        if active_jobs >= max_pending:
+            raise HTTPException(
+                status_code=429,
+                detail="Vehicle detection worker is busy. Please wait for the current job to finish.",
+            )
         _DETECTION_JOBS[job_id] = job_record
+        _prune_finished_jobs_locked()
 
     background_tasks.add_task(
         _run_detection_job,

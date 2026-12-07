@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gc
 import json
 import os
 import shutil
@@ -15,6 +16,45 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
+
+
+def _env_positive_int(var_name: str, default: int) -> int:
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _env_nonneg_int(var_name: str, default: int) -> int:
+    raw = os.getenv(var_name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
+DEFAULT_TORCH_THREADS = _env_positive_int("TORCH_NUM_THREADS", 2)
+DEFAULT_YOLO_IMGSZ = _env_positive_int("YOLO_IMGSZ", 416)
+DEFAULT_MAX_OUTPUT_WIDTH = _env_positive_int("MAX_OUTPUT_WIDTH", 768)
+DEFAULT_MAX_DETECTION_FRAMES = _env_nonneg_int("MAX_DETECTION_FRAMES", 0)
+DEFAULT_FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast").strip() or "veryfast"
+DEFAULT_FFMPEG_THREADS = _env_positive_int("FFMPEG_THREADS", 1)
+DEFAULT_FFMPEG_TIMEOUT_SECONDS = _env_positive_int("FFMPEG_TIMEOUT_SECONDS", 300)
+DEFAULT_GC_INTERVAL = _env_positive_int("DETECTOR_GC_INTERVAL", 25)
+
+# Cap BLAS/OpenMP worker pools before PyTorch loads to minimize CPU thread buffers.
+os.environ.setdefault("OMP_NUM_THREADS", str(DEFAULT_TORCH_THREADS))
+os.environ.setdefault("MKL_NUM_THREADS", str(DEFAULT_TORCH_THREADS))
+os.environ.setdefault("OPENBLAS_NUM_THREADS", str(DEFAULT_TORCH_THREADS))
+
+import torch  # noqa: E402
 
 from .tracker import BaseTracker, CountingLine, Detection, IoUCentroidTracker, TrackedVehicle
 
@@ -68,15 +108,30 @@ def resolve_model_path(model_path: Optional[Path | str] = None) -> Path:
     return DEFAULT_MODEL_PATH
 
 
+def _configure_torch_cpu(num_threads: Optional[int] = None) -> None:
+    """Apply conservative CPU thread limits without failing if PyTorch pools are locked."""
+    threads = num_threads if (num_threads and num_threads > 0) else DEFAULT_TORCH_THREADS
+    try:
+        torch.set_num_threads(threads)
+    except RuntimeError:
+        pass
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
+
 def get_model(model_path: Optional[Path | str] = None) -> YOLO:
-    """Load and cache the YOLO11s model thread-safely."""
+    """Load and cache the YOLO11s model thread-safely on CPU."""
     resolved = resolve_model_path(model_path)
     if not resolved.is_file():
         raise FileNotFoundError(f"YOLO model file not found: {resolved}")
     key = str(resolved.resolve())
     with _MODEL_LOCK:
+        _configure_torch_cpu()
         if key not in _MODEL_CACHE:
-            _MODEL_CACHE[key] = YOLO(key)
+            model = YOLO(key)
+            _MODEL_CACHE[key] = model
         return _MODEL_CACHE[key]
 
 
@@ -96,30 +151,113 @@ def _resolve_ffmpeg() -> str:
     raise FileNotFoundError("ffmpeg executable not found on PATH.")
 
 
-def transcode_to_h264(input_path: Path, output_path: Path) -> Path:
+def _run_ffmpeg(
+    cmd: List[str],
+    output_path: Path,
+    label: str,
+    timeout_seconds: Optional[int] = None,
+) -> Path:
+    """Execute a bounded FFmpeg subprocess and remove partial output on timeout or error."""
+    timeout_val = (
+        timeout_seconds
+        if (timeout_seconds is not None and timeout_seconds > 0)
+        else _env_positive_int("FFMPEG_TIMEOUT_SECONDS", DEFAULT_FFMPEG_TIMEOUT_SECONDS)
+    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout_val,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"FFmpeg {label} timed out after {timeout_val}s."
+        ) from exc
+
+    if proc.returncode != 0 or not output_path.is_file():
+        output_path.unlink(missing_ok=True)
+        details = (proc.stdout or "")[-500:]
+        raise RuntimeError(
+            f"FFmpeg {label} failed (code {proc.returncode}): {details}"
+        )
+    return output_path
+
+
+def transcode_to_h264(
+    input_path: Path,
+    output_path: Path,
+    preset: Optional[str] = None,
+    threads: Optional[int] = None,
+    timeout_seconds: Optional[int] = None,
+) -> Path:
     """Transcode a video to browser-compatible H.264 MP4 (yuv420p + faststart)."""
     ffmpeg_bin = _resolve_ffmpeg()
+    ffmpeg_preset = (preset or DEFAULT_FFMPEG_PRESET).strip() or "veryfast"
+    ffmpeg_threads = str(threads if (threads and threads > 0) else DEFAULT_FFMPEG_THREADS)
     cmd = [
         ffmpeg_bin,
         "-y",
+        "-threads",
+        ffmpeg_threads,
         "-i",
         str(input_path),
         "-c:v",
         "libx264",
         "-preset",
-        "fast",
+        ffmpeg_preset,
         "-crf",
         "23",
+        "-threads",
+        ffmpeg_threads,
         "-pix_fmt",
         "yuv420p",
         "-movflags",
         "+faststart",
         str(output_path),
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if proc.returncode != 0 or not output_path.is_file():
-        raise RuntimeError(f"FFmpeg H.264 transcoding failed (code {proc.returncode}): {proc.stdout}")
-    return output_path
+    return _run_ffmpeg(cmd, output_path, label="H.264 transcoding", timeout_seconds=timeout_seconds)
+
+
+def _prescale_video_input(
+    input_path: Path,
+    output_path: Path,
+    out_w: int,
+    out_h: int,
+    max_frames: int = 0,
+    threads: Optional[int] = None,
+    timeout_seconds: Optional[int] = None,
+) -> Path:
+    """Downscale an oversized source video to target dimensions in an isolated FFmpeg subprocess."""
+    ffmpeg_bin = _resolve_ffmpeg()
+    ffmpeg_threads = str(threads if (threads and threads > 0) else DEFAULT_FFMPEG_THREADS)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-threads",
+        ffmpeg_threads,
+        "-i",
+        str(input_path),
+        "-vf",
+        f"scale={out_w}:{out_h}",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-threads",
+        ffmpeg_threads,
+        "-an",
+    ]
+    if max_frames > 0:
+        cmd.extend(["-frames:v", str(max_frames)])
+    cmd.append(str(output_path))
+    return _run_ffmpeg(cmd, output_path, label="pre-scale", timeout_seconds=timeout_seconds)
 
 
 def _draw_annotations(
@@ -196,14 +334,30 @@ class VehicleDetector:
         model_path: Optional[Path | str] = None,
         conf: float = 0.25,
         iou: float = 0.45,
-        imgsz: int = 640,
-        max_output_width: int = 1280,
+        imgsz: Optional[int] = None,
+        max_output_width: Optional[int] = None,
+        device: str = "cpu",
+        max_frames: Optional[int] = None,
     ) -> None:
         self.model_path = resolve_model_path(model_path)
         self.conf = conf
         self.iou = iou
-        self.imgsz = imgsz
-        self.max_output_width = max_output_width
+        self.imgsz = (
+            int(imgsz)
+            if (imgsz is not None and imgsz > 0)
+            else _env_positive_int("YOLO_IMGSZ", DEFAULT_YOLO_IMGSZ)
+        )
+        self.max_output_width = (
+            int(max_output_width)
+            if (max_output_width is not None and max_output_width > 0)
+            else _env_positive_int("MAX_OUTPUT_WIDTH", DEFAULT_MAX_OUTPUT_WIDTH)
+        )
+        self.device = (device or "cpu").strip() or "cpu"
+        self.max_frames = (
+            int(max_frames)
+            if (max_frames is not None and max_frames >= 0)
+            else _env_nonneg_int("MAX_DETECTION_FRAMES", DEFAULT_MAX_DETECTION_FRAMES)
+        )
         self.model = get_model(self.model_path)
         self.class_names: Dict[int, str] = {
             int(k): str(v) for k, v in self.model.names.items()
@@ -270,6 +424,38 @@ class VehicleDetector:
         scale_x = out_w / float(orig_w)
         scale_y = out_h / float(orig_h)
 
+        max_frames_limit = self.max_frames
+        prescaled_input_path = out_dir / "_prescaled_input.mp4"
+        decode_is_prescaled = False
+        box_rescale_needed = (out_w != orig_w or out_h != orig_h)
+
+        # Fail closed when pre-scaling oversized videos so full-resolution 4K streams are never decoded in-process.
+        if box_rescale_needed:
+            cap.release()
+            try:
+                _prescale_video_input(
+                    src_path,
+                    prescaled_input_path,
+                    out_w=out_w,
+                    out_h=out_h,
+                    max_frames=max_frames_limit,
+                )
+            except Exception as exc:
+                prescaled_input_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Pre-scaling oversized video '{src_path.name}' ({orig_w}x{orig_h} -> {out_w}x{out_h}) failed: {exc}"
+                ) from exc
+
+            cap = cv2.VideoCapture(str(prescaled_input_path))
+            if not cap.isOpened():
+                cap.release()
+                prescaled_input_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"Failed to open pre-scaled video with OpenCV: {prescaled_input_path}"
+                )
+            decode_is_prescaled = True
+            gc.collect()
+
         raw_video_path = out_dir / "_annotated_raw.mp4"
         final_video_path = out_dir / "annotated.mp4"
         counts_csv_path = out_dir / "counts.csv"
@@ -279,6 +465,7 @@ class VehicleDetector:
         writer = cv2.VideoWriter(str(raw_video_path), fourcc, fps, (out_w, out_h))
         if not writer.isOpened():
             cap.release()
+            prescaled_input_path.unlink(missing_ok=True)
             raise RuntimeError(f"Failed to create VideoWriter at {raw_video_path}")
 
         start_time = time.perf_counter()
@@ -286,111 +473,173 @@ class VehicleDetector:
         processed_frames = 0
         latest_tracks: List[TrackedVehicle] = []
         latest_unique_total = 0
-        per_frame_counts: List[int] = []
+        frame_count_sum = 0
         peak_frame_count = 0
         peak_frame_index = 0
         frames_with_vehicles = 0
-        csv_rows: List[Dict[str, object]] = []
+
+        effective_total_frames = (
+            min(total_frames, max_frames_limit)
+            if (max_frames_limit > 0 and total_frames > 0)
+            else (max_frames_limit if max_frames_limit > 0 else total_frames)
+        )
+        resize_needed = box_rescale_needed and not decode_is_prescaled
+        inv_scale_x = (orig_w / float(out_w)) if scale_x > 0 else 1.0
+        inv_scale_y = (orig_h / float(out_h)) if scale_y > 0 else 1.0
+
+        fieldnames = [
+            "frame_index",
+            "timestamp_s",
+            "raw_detections",
+            "frame_vehicle_count",
+            "cumulative_unique_vehicles",
+            "active_track_ids",
+            "frame_class_breakdown",
+        ]
+
+        _configure_torch_cpu()
 
         try:
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            try:
+                with counts_csv_path.open("w", newline="", encoding="utf-8") as cf:
+                    csv_writer = csv.DictWriter(cf, fieldnames=fieldnames)
+                    csv_writer.writeheader()
 
-                if frame_idx % frame_stride == 0:
-                    results = self.model.predict(
-                        source=frame,
-                        conf=conf_val,
-                        iou=iou_val,
-                        imgsz=self.imgsz,
-                        agnostic_nms=True,
-                        verbose=False,
-                    )
-                    detections: List[Detection] = []
-                    for r in results:
-                        if r.boxes is None:
-                            continue
-                        boxes_xyxy = r.boxes.xyxy.cpu().numpy()
-                        confs = r.boxes.conf.cpu().numpy()
-                        clss = r.boxes.cls.cpu().numpy().astype(int)
-                        for box, c, cls_id in zip(boxes_xyxy, confs, clss):
-                            detections.append(
-                                Detection(
-                                    bbox=(float(box[0]), float(box[1]), float(box[2]), float(box[3])),
-                                    confidence=float(c),
-                                    class_id=int(cls_id),
-                                    class_name=self.class_names.get(int(cls_id), str(cls_id)),
+                    while True:
+                        if max_frames_limit > 0 and frame_idx >= max_frames_limit:
+                            break
+
+                        ret, frame = cap.read()
+                        if not ret:
+                            break
+
+                        # Downscale oversized frames immediately if decoder pre-scale wasn't used.
+                        if resize_needed:
+                            work_frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+                            del frame
+                        else:
+                            work_frame = frame
+
+                        if frame_idx % frame_stride == 0:
+                            with torch.inference_mode():
+                                results = self.model.predict(
+                                    source=work_frame,
+                                    conf=conf_val,
+                                    iou=iou_val,
+                                    imgsz=self.imgsz,
+                                    device=self.device,
+                                    agnostic_nms=True,
+                                    verbose=False,
                                 )
+
+                            detections: List[Detection] = []
+                            for r in results:
+                                if r.boxes is None:
+                                    continue
+                                boxes_xyxy = r.boxes.xyxy.cpu().numpy()
+                                confs = r.boxes.conf.cpu().numpy()
+                                clss = r.boxes.cls.cpu().numpy().astype(int)
+                                for box, c, cls_id in zip(boxes_xyxy, confs, clss):
+                                    if box_rescale_needed:
+                                        x1 = float(box[0]) * inv_scale_x
+                                        y1 = float(box[1]) * inv_scale_y
+                                        x2 = float(box[2]) * inv_scale_x
+                                        y2 = float(box[3]) * inv_scale_y
+                                    else:
+                                        x1 = float(box[0])
+                                        y1 = float(box[1])
+                                        x2 = float(box[2])
+                                        y2 = float(box[3])
+                                    detections.append(
+                                        Detection(
+                                            bbox=(x1, y1, x2, y2),
+                                            confidence=float(c),
+                                            class_id=int(cls_id),
+                                            class_name=self.class_names.get(int(cls_id), str(cls_id)),
+                                        )
+                                    )
+                                del boxes_xyxy, confs, clss
+                            del results
+
+                            latest_tracks = active_tracker.update(detections, (orig_h, orig_w))
+                            if counting_line is not None:
+                                counting_line.check_tracks(latest_tracks, (orig_h, orig_w))
+
+                            unique_snapshot = active_tracker.get_unique_counts()
+                            latest_unique_total = int(unique_snapshot["total_unique_vehicles"])
+
+                            frame_vehicle_count = len(latest_tracks)
+                            frame_count_sum += frame_vehicle_count
+                            if frame_vehicle_count > 0:
+                                frames_with_vehicles += 1
+                            if frame_vehicle_count > peak_frame_count:
+                                peak_frame_count = frame_vehicle_count
+                                peak_frame_index = frame_idx
+
+                            frame_class_counts: Dict[str, int] = defaultdict(int)
+                            for tr in latest_tracks:
+                                frame_class_counts[tr.class_name] += 1
+
+                            csv_writer.writerow(
+                                {
+                                    "frame_index": frame_idx,
+                                    "timestamp_s": round(frame_idx / fps, 3),
+                                    "raw_detections": len(detections),
+                                    "frame_vehicle_count": frame_vehicle_count,
+                                    "cumulative_unique_vehicles": latest_unique_total,
+                                    "active_track_ids": ";".join(str(tr.track_id) for tr in latest_tracks),
+                                    "frame_class_breakdown": json.dumps(dict(frame_class_counts)),
+                                }
                             )
+                            processed_frames += 1
+                            del detections, frame_class_counts
 
-                    latest_tracks = active_tracker.update(detections, (orig_h, orig_w))
-                    if counting_line is not None:
-                        counting_line.check_tracks(latest_tracks, (orig_h, orig_w))
+                            if progress_callback is not None:
+                                denom = effective_total_frames if effective_total_frames > 0 else max(frame_idx + 1, 1)
+                                pct = min(90.0, (frame_idx + 1) / denom * 90.0)
+                                progress_callback(pct, frame_idx + 1, effective_total_frames, latest_unique_total)
 
-                    unique_snapshot = active_tracker.get_unique_counts()
-                    latest_unique_total = int(unique_snapshot["total_unique_vehicles"])
+                        _draw_annotations(
+                            work_frame,
+                            latest_tracks,
+                            scale_x=scale_x,
+                            scale_y=scale_y,
+                            unique_total=latest_unique_total,
+                            frame_idx=frame_idx,
+                            total_frames=effective_total_frames or (frame_idx + 1),
+                            counting_line=counting_line,
+                        )
+                        writer.write(work_frame)
+                        del work_frame
+                        frame_idx += 1
 
-                    frame_vehicle_count = len(latest_tracks)
-                    per_frame_counts.append(frame_vehicle_count)
-                    if frame_vehicle_count > 0:
-                        frames_with_vehicles += 1
-                    if frame_vehicle_count > peak_frame_count:
-                        peak_frame_count = frame_vehicle_count
-                        peak_frame_index = frame_idx
+                        if frame_idx % DEFAULT_GC_INTERVAL == 0:
+                            gc.collect()
+            finally:
+                cap.release()
+                writer.release()
+                prescaled_input_path.unlink(missing_ok=True)
+                predictor = getattr(self.model, "predictor", None)
+                if predictor is not None:
+                    if hasattr(predictor, "results"):
+                        predictor.results = None
+                    if hasattr(predictor, "batch"):
+                        predictor.batch = None
+                gc.collect()
 
-                    frame_class_counts: Dict[str, int] = defaultdict(int)
-                    for tr in latest_tracks:
-                        frame_class_counts[tr.class_name] += 1
+            if frame_idx == 0:
+                raise RuntimeError(f"Video contained 0 readable frames: {src_path}")
 
-                    csv_rows.append(
-                        {
-                            "frame_index": frame_idx,
-                            "timestamp_s": round(frame_idx / fps, 3),
-                            "raw_detections": len(detections),
-                            "frame_vehicle_count": frame_vehicle_count,
-                            "cumulative_unique_vehicles": latest_unique_total,
-                            "active_track_ids": ";".join(str(tr.track_id) for tr in latest_tracks),
-                            "frame_class_breakdown": json.dumps(dict(frame_class_counts)),
-                        }
-                    )
-                    processed_frames += 1
+            if progress_callback is not None:
+                progress_callback(92.0, frame_idx, effective_total_frames or frame_idx, latest_unique_total)
 
-                    if progress_callback is not None:
-                        denom = total_frames if total_frames > 0 else max(frame_idx + 1, 1)
-                        pct = min(90.0, (frame_idx + 1) / denom * 90.0)
-                        progress_callback(pct, frame_idx + 1, total_frames, latest_unique_total)
-
-                out_frame = (
-                    cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
-                    if (out_w != orig_w or out_h != orig_h)
-                    else frame.copy()
-                )
-                _draw_annotations(
-                    out_frame,
-                    latest_tracks,
-                    scale_x=scale_x,
-                    scale_y=scale_y,
-                    unique_total=latest_unique_total,
-                    frame_idx=frame_idx,
-                    total_frames=total_frames or (frame_idx + 1),
-                    counting_line=counting_line,
-                )
-                writer.write(out_frame)
-                frame_idx += 1
+            transcode_to_h264(raw_video_path, final_video_path)
+        except Exception:
+            counts_csv_path.unlink(missing_ok=True)
+            final_video_path.unlink(missing_ok=True)
+            raise
         finally:
-            cap.release()
-            writer.release()
-
-        if frame_idx == 0:
             raw_video_path.unlink(missing_ok=True)
-            raise RuntimeError(f"Video contained 0 readable frames: {src_path}")
-
-        if progress_callback is not None:
-            progress_callback(92.0, frame_idx, total_frames or frame_idx, latest_unique_total)
-
-        transcode_to_h264(raw_video_path, final_video_path)
-        raw_video_path.unlink(missing_ok=True)
 
         elapsed_s = round(time.perf_counter() - start_time, 3)
         unique_final = active_tracker.get_unique_counts()
@@ -402,25 +651,10 @@ class VehicleDetector:
         }
 
         avg_per_frame = (
-            round(sum(per_frame_counts) / len(per_frame_counts), 2)
-            if per_frame_counts
+            round(frame_count_sum / processed_frames, 2)
+            if processed_frames > 0
             else 0.0
         )
-
-        # Write counts.csv
-        fieldnames = [
-            "frame_index",
-            "timestamp_s",
-            "raw_detections",
-            "frame_vehicle_count",
-            "cumulative_unique_vehicles",
-            "active_track_ids",
-            "frame_class_breakdown",
-        ]
-        with counts_csv_path.open("w", newline="", encoding="utf-8") as cf:
-            csv_writer = csv.DictWriter(cf, fieldnames=fieldnames)
-            csv_writer.writeheader()
-            csv_writer.writerows(csv_rows)
 
         summary: Dict[str, object] = {
             "job_id": job_id,
@@ -434,6 +668,8 @@ class VehicleDetector:
                 "conf": conf_val,
                 "iou": iou_val,
                 "imgsz": self.imgsz,
+                "device": self.device,
+                "max_output_width": self.max_output_width,
             },
             "video_info": {
                 "original_resolution": f"{orig_w}x{orig_h}",
@@ -476,11 +712,21 @@ def process_video(
     frame_stride: int = 2,
     conf: float = 0.25,
     iou: float = 0.45,
-    imgsz: int = 640,
+    imgsz: Optional[int] = None,
+    max_output_width: Optional[int] = None,
+    device: str = "cpu",
+    max_frames: Optional[int] = None,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> Dict[str, object]:
     """Convenience entry point using the cached YOLO11s models/best.pt detector."""
-    detector = VehicleDetector(conf=conf, iou=iou, imgsz=imgsz)
+    detector = VehicleDetector(
+        conf=conf,
+        iou=iou,
+        imgsz=imgsz,
+        max_output_width=max_output_width,
+        device=device,
+        max_frames=max_frames,
+    )
     return detector.process_video(
         video_path=video_path,
         output_dir=output_dir,
