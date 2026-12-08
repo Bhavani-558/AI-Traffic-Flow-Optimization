@@ -1,11 +1,16 @@
 import axios from 'axios';
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8001';
+export const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || 'http://127.0.0.1:8001';
+
+export const RUN_DETECTION_TIMEOUT_MS = 60000;
+export const STATUS_POLL_TIMEOUT_MS = 30000;
 
 const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 15000,
 });
+
+export default api;
 
 export const getHealth = () => api.get('/api/health');
 export const getDetections = () => api.get('/api/detections');
@@ -32,16 +37,23 @@ export const runVehicleDetection = ({
   confidence = 0.25,
   frame_stride = 2,
 }) =>
-  api.post('/api/vehicle-detection/run', {
-    source_type,
-    filename,
-    confidence,
-    frame_stride,
-  });
+  api.post(
+    '/api/vehicle-detection/run',
+    {
+      source_type,
+      filename,
+      confidence,
+      frame_stride,
+    },
+    { timeout: RUN_DETECTION_TIMEOUT_MS }
+  );
 
 // Poll background vehicle detection job status
-export const getVehicleDetectionStatus = (jobId) =>
-  api.get(`/api/vehicle-detection/status/${encodeURIComponent(jobId)}`);
+export const getVehicleDetectionStatus = (jobId, signal) =>
+  api.get(`/api/vehicle-detection/status/${encodeURIComponent(jobId)}`, {
+    timeout: STATUS_POLL_TIMEOUT_MS,
+    ...(signal ? { signal } : {}),
+  });
 
 // Assess video traffic activity & optional TomTom road-segment congestion for a detection job
 export const getVehicleDetectionCongestion = (

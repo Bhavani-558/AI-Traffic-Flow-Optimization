@@ -65,6 +65,10 @@ import {
   saveDetectionSource,
   STORAGE_KEYS,
 } from '../persistence';
+import {
+  restoreDetectionJobStatus,
+  startDetectionStatusPolling,
+} from '../detectionPolling';
 import { THEME_COLORS } from '../theme';
 
 const VEHICLE_CLASSES = [
@@ -222,7 +226,29 @@ export default function VehicleDetection() {
   // Detection job & polling state
   const [startingJob, setStartingJob] = useState(false);
   const [detectionError, setDetectionError] = useState(null);
+  const [statusPollWarning, setStatusPollWarning] = useState(null);
+  const [statusPollExhausted, setStatusPollExhausted] = useState(false);
+  const [pollRetryToken, setPollRetryToken] = useState(0);
   const [staleJobNotice, setStaleJobNotice] = useState(null);
+  const immediatePollJobIdRef = useRef(
+    initialSavedJob &&
+      (initialSavedJob.status === 'queued' || initialSavedJob.status === 'processing')
+      ? initialSavedJob.jobId
+      : null
+  );
+  const wasRestoredActiveRef = useRef(
+    Boolean(
+      initialSavedJob &&
+        (initialSavedJob.status === 'queued' || initialSavedJob.status === 'processing')
+    )
+  );
+  const restorationHandleRef = useRef(null);
+  const selectedVideoRef = useRef(selectedVideo);
+  const uploadSuccessRef = useRef(uploadSuccess);
+  useEffect(() => {
+    selectedVideoRef.current = selectedVideo;
+    uploadSuccessRef.current = uploadSuccess;
+  }, [selectedVideo, uploadSuccess]);
   const [jobStatus, setJobStatus] = useState(() => {
     if (!initialSavedJob) return null;
     return {
@@ -292,43 +318,55 @@ export default function VehicleDetection() {
     };
   }, [initialSavedSource]);
 
-  // Verify any persisted detection job against backend on mount so status/results stay accurate
+  // Verify persisted terminal detection jobs against backend on mount;
+  // active ('queued'/'processing') jobs skip this request and run one immediate sequential poll instead.
   useEffect(() => {
     const savedJobId = initialSavedJob?.jobId;
-    if (!savedJobId) return undefined;
+    if (
+      !savedJobId ||
+      initialSavedJob.status === 'queued' ||
+      initialSavedJob.status === 'processing'
+    ) {
+      return undefined;
+    }
 
-    let cancelled = false;
-    getVehicleDetectionStatus(savedJobId)
-      .then((res) => {
-        if (cancelled || !res.data) return;
-        setJobStatus(res.data);
-        saveDetectionJob(res.data, {
-          sourceType: res.data.source_type ?? initialSavedJob.sourceType,
-          filename: res.data.filename || initialSavedJob.filename,
+    const handle = restoreDetectionJobStatus({
+      jobId: savedJobId,
+      fetchStatus: getVehicleDetectionStatus,
+      onRestored: (data) => {
+        if (!data) return;
+        setStatusPollWarning(null);
+        setStatusPollExhausted(false);
+        setJobStatus(data);
+        saveDetectionJob(data, {
+          sourceType: data.source_type ?? initialSavedJob.sourceType,
+          filename: data.filename || initialSavedJob.filename,
           originalFilename: initialSavedJob.originalFilename,
           selectedSampleName: initialSavedJob.selectedSampleName,
         });
-        if (res.data.status === 'completed') {
+        if (data.status === 'completed') {
           setCongestionLoading(true);
           setCongestionError(null);
-        } else if (res.data.status === 'failed') {
-          setDetectionError(res.data.error || 'Vehicle detection job failed.');
+        } else if (data.status === 'failed') {
+          setDetectionError(data.error || 'Vehicle detection job failed.');
         }
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        if (err?.response?.status === 404) {
-          clearDetectionJob();
-          setJobStatus(null);
-          setCongestionData(null);
-          setStaleJobNotice(
-            `Previously saved detection job (${savedJobId}) is no longer available on the server.`
-          );
-        }
-      });
+      },
+      onNotFound: () => {
+        clearDetectionJob();
+        setJobStatus(null);
+        setCongestionData(null);
+        setStaleJobNotice(
+          `Previously saved detection job (${savedJobId}) is no longer available on the server.`
+        );
+      },
+    });
+    restorationHandleRef.current = handle;
 
     return () => {
-      cancelled = true;
+      handle.stop();
+      if (restorationHandleRef.current === handle) {
+        restorationHandleRef.current = null;
+      }
     };
   }, [initialSavedJob]);
 
@@ -374,57 +412,99 @@ export default function VehicleDetection() {
     };
   }, []);
 
-  // Poll job status while queued or processing
+  // Sequentially poll job status while queued or processing (never overlapping requests)
+  const activeJobId = jobStatus?.job_id;
+  const isActiveJob = jobStatus?.status === 'queued' || jobStatus?.status === 'processing';
   useEffect(() => {
-    const jobId = jobStatus?.job_id;
-    const status = jobStatus?.status;
-    if (!jobId || (status !== 'queued' && status !== 'processing')) {
+    if (!activeJobId || !isActiveJob || statusPollExhausted) {
       return undefined;
     }
 
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await getVehicleDetectionStatus(jobId);
-        if (!cancelled && res.data) {
-          setJobStatus(res.data);
-          saveDetectionJob(res.data, {
-            originalFilename:
-              res.data.source_type === 'upload' &&
-              uploadSuccess?.filename === res.data.filename &&
-              uploadSuccess?.original
-                ? uploadSuccess.original
-                : res.data.filename,
-            selectedSampleName:
-              res.data.source_type === 'sample' ? selectedVideo?.name : null,
-          });
-          if (res.data.status === 'completed') {
-            setCongestionLoading(true);
-            setCongestionError(null);
-          } else if (res.data.status === 'failed') {
-            setDetectionError(res.data.error || 'Vehicle detection job failed.');
-          }
-        }
-      } catch (e) {
-        if (!cancelled) {
-          const msg = e.response?.data?.detail || e.message || 'Failed to check detection job status.';
-          setDetectionError(msg);
-          setJobStatus((prev) => {
-            if (!prev) return prev;
-            const next = { ...prev, status: 'failed', error: msg };
-            saveDetectionJob(next);
-            return next;
-          });
-        }
+    const shouldPollImmediately = immediatePollJobIdRef.current === activeJobId;
+    const clearImmediateMarker = () => {
+      if (immediatePollJobIdRef.current === activeJobId) {
+        immediatePollJobIdRef.current = null;
       }
     };
 
-    const intervalId = setInterval(poll, 1000);
+    const poller = startDetectionStatusPolling({
+      jobId: activeJobId,
+      fetchStatus: getVehicleDetectionStatus,
+      ...(shouldPollImmediately ? { initialDelayMs: 0 } : {}),
+      onStatus: (data) => {
+        clearImmediateMarker();
+        wasRestoredActiveRef.current = false;
+        setStatusPollWarning(null);
+        setStatusPollExhausted(false);
+        setJobStatus(data);
+        const currentUpload = uploadSuccessRef.current;
+        const currentSelected = selectedVideoRef.current;
+        saveDetectionJob(data, {
+          originalFilename:
+            data.source_type === 'upload' &&
+              currentUpload?.filename === data.filename &&
+              currentUpload?.original
+              ? currentUpload.original
+              : data.filename,
+          selectedSampleName:
+            data.source_type === 'sample' ? currentSelected?.name : null,
+        });
+        if (data.status === 'completed') {
+          setDetectionError(null);
+          setCongestionLoading(true);
+          setCongestionError(null);
+        } else if (data.status === 'failed') {
+          setDetectionError(data.error || 'Vehicle detection job failed.');
+        }
+      },
+      onTransientError: ({ consecutiveFailures, maxConsecutiveFailures, message }) => {
+        clearImmediateMarker();
+        setStatusPollWarning(
+          `Status check temporarily unavailable (${message}). Retrying (${consecutiveFailures}/${maxConsecutiveFailures})...`
+        );
+      },
+      onMaxFailures: ({ maxConsecutiveFailures, message }) => {
+        clearImmediateMarker();
+        setStatusPollWarning(null);
+        setStatusPollExhausted(true);
+        setDetectionError(
+          `Unable to verify job status after ${maxConsecutiveFailures} consecutive attempts (${message}). The job may still be running on the server — retry status checking or refresh.`
+        );
+      },
+      onTerminalError: ({ status, message }) => {
+        clearImmediateMarker();
+        const wasRestored = wasRestoredActiveRef.current;
+        wasRestoredActiveRef.current = false;
+        setStatusPollWarning(null);
+        setStatusPollExhausted(false);
+        if (status === 404) {
+          clearDetectionJob();
+          setJobStatus(null);
+          setCongestionData(null);
+          if (wasRestored) {
+            setDetectionError(null);
+            setStaleJobNotice(
+              `Previously saved detection job (${activeJobId}) is no longer available on the server.`
+            );
+          } else {
+            setDetectionError(message);
+          }
+          return;
+        }
+        setDetectionError(message);
+        setJobStatus((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, status: 'failed', error: message };
+          saveDetectionJob(next);
+          return next;
+        });
+      },
+    });
+
     return () => {
-      cancelled = true;
-      clearInterval(intervalId);
+      poller.stop();
     };
-  }, [jobStatus?.job_id, jobStatus?.status, uploadSuccess, selectedVideo]);
+  }, [activeJobId, isActiveJob, statusPollExhausted, pollRetryToken]);
 
   // Fetch Traffic Congestion Assessment once detection job completes or location changes
   useEffect(() => {
@@ -444,10 +524,10 @@ export default function VehicleDetection() {
 
     const queryParams = activeLocation
       ? {
-          latitude: activeLocation.latitude,
-          longitude: activeLocation.longitude,
-          address: activeLocation.address || undefined,
-        }
+        latitude: activeLocation.latitude,
+        longitude: activeLocation.longitude,
+        address: activeLocation.address || undefined,
+      }
       : {};
 
     getVehicleDetectionCongestion(jobId, queryParams, controller.signal)
@@ -462,8 +542,8 @@ export default function VehicleDetection() {
         setCongestionData(null);
         setCongestionError(
           e?.response?.data?.detail ||
-            e?.message ||
-            'Failed to load traffic congestion assessment.'
+          e?.message ||
+          'Failed to load traffic congestion assessment.'
         );
       })
       .finally(() => {
@@ -478,7 +558,8 @@ export default function VehicleDetection() {
   }, [jobStatus?.job_id, jobStatus?.status, activeLocation]);
 
   const isProcessing =
-    startingJob || jobStatus?.status === 'queued' || jobStatus?.status === 'processing';
+    startingJob ||
+    ((jobStatus?.status === 'queued' || jobStatus?.status === 'processing') && !statusPollExhausted);
 
   const selectInputFile = (file) => {
     if (!file) return;
@@ -566,9 +647,17 @@ export default function VehicleDetection() {
 
   const handleRunDetection = async () => {
     if (!activeTarget || isProcessing || runSubmittingRef.current) return;
+    if (restorationHandleRef.current) {
+      restorationHandleRef.current.stop();
+      restorationHandleRef.current = null;
+    }
+    immediatePollJobIdRef.current = null;
+    wasRestoredActiveRef.current = false;
     runSubmittingRef.current = true;
     setStartingJob(true);
     setDetectionError(null);
+    setStatusPollWarning(null);
+    setStatusPollExhausted(false);
     setStaleJobNotice(null);
     setCongestionData(null);
     setCongestionError(null);
@@ -604,19 +693,35 @@ export default function VehicleDetection() {
   };
 
   const handleClearResults = () => {
+    if (restorationHandleRef.current) {
+      restorationHandleRef.current.stop();
+      restorationHandleRef.current = null;
+    }
     if (congestionAbortRef.current) {
       congestionAbortRef.current.abort();
       congestionAbortRef.current = null;
     }
     congestionReqSeqRef.current += 1;
+    immediatePollJobIdRef.current = null;
+    wasRestoredActiveRef.current = false;
     clearDetectionJob();
     setJobStatus(null);
     setDetectionError(null);
+    setStatusPollWarning(null);
+    setStatusPollExhausted(false);
     setStaleJobNotice(null);
     setCongestionData(null);
     setCongestionError(null);
     setCongestionLoading(false);
     setAssessmentDetailsOpen(false);
+  };
+
+  const handleRetryStatusCheck = () => {
+    immediatePollJobIdRef.current = jobStatus?.job_id || null;
+    setDetectionError(null);
+    setStatusPollWarning(null);
+    setStatusPollExhausted(false);
+    setPollRetryToken((prev) => prev + 1);
   };
 
   const handleApplyLocation = () => {
@@ -672,8 +777,8 @@ export default function VehicleDetection() {
     const allCounts = summary.counts.all_classes_counts || {};
     const classNames = summary.model_classes
       ? Object.entries(summary.model_classes)
-          .sort((a, b) => Number(a[0]) - Number(b[0]))
-          .map(([, name]) => name)
+        .sort((a, b) => Number(a[0]) - Number(b[0]))
+        .map(([, name]) => name)
       : VEHICLE_CLASSES;
 
     return classNames.map((name) => ({
@@ -1369,8 +1474,24 @@ export default function VehicleDetection() {
                 </Paper>
               )}
 
+              {statusPollWarning && (
+                <Alert severity="warning" sx={{ mt: 2 }}>
+                  {statusPollWarning}
+                </Alert>
+              )}
+
               {detectionError && (
-                <Alert severity="error" sx={{ mt: 2 }}>
+                <Alert
+                  severity="error"
+                  sx={{ mt: 2 }}
+                  action={
+                    statusPollExhausted && jobStatus?.job_id ? (
+                      <Button color="inherit" size="small" onClick={handleRetryStatusCheck}>
+                        Retry Status Check
+                      </Button>
+                    ) : undefined
+                  }
+                >
                   {detectionError}
                 </Alert>
               )}
@@ -1782,7 +1903,7 @@ export default function VehicleDetection() {
                             sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}
                           >
                             {videoActivity?.vehicle_presence_pct !== null &&
-                            videoActivity?.vehicle_presence_pct !== undefined
+                              videoActivity?.vehicle_presence_pct !== undefined
                               ? `${videoActivity.vehicle_presence_pct}%`
                               : 'Unavailable'}
                           </Typography>
@@ -1799,7 +1920,7 @@ export default function VehicleDetection() {
                             sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}
                           >
                             {videoActivity?.unique_vehicles_per_minute !== null &&
-                            videoActivity?.unique_vehicles_per_minute !== undefined
+                              videoActivity?.unique_vehicles_per_minute !== undefined
                               ? `${videoActivity.unique_vehicles_per_minute} veh/min`
                               : 'Unavailable'}
                           </Typography>
@@ -1816,7 +1937,7 @@ export default function VehicleDetection() {
                             sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}
                           >
                             {videoActivity?.mean_track_dwell_s !== null &&
-                            videoActivity?.mean_track_dwell_s !== undefined
+                              videoActivity?.mean_track_dwell_s !== undefined
                               ? `${videoActivity.mean_track_dwell_s}s`
                               : 'Unavailable'}
                           </Typography>
@@ -1833,7 +1954,7 @@ export default function VehicleDetection() {
                             sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}
                           >
                             {videoActivity?.total_raw_detections !== null &&
-                            videoActivity?.total_raw_detections !== undefined
+                              videoActivity?.total_raw_detections !== undefined
                               ? videoActivity.total_raw_detections
                               : 'Unavailable'}
                           </Typography>
@@ -1937,8 +2058,8 @@ export default function VehicleDetection() {
                             sx={{ mt: 0.25, fontVariantNumeric: 'tabular-nums' }}
                           >
                             {tomtomSegment?.available &&
-                            tomtomSegment.confidence !== null &&
-                            tomtomSegment.confidence !== undefined
+                              tomtomSegment.confidence !== null &&
+                              tomtomSegment.confidence !== undefined
                               ? `${(Number(tomtomSegment.confidence) * 100).toFixed(0)}%`
                               : 'Unavailable'}
                           </Typography>
