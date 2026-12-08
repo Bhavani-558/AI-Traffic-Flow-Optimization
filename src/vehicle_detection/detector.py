@@ -44,7 +44,7 @@ DEFAULT_TORCH_THREADS = _env_positive_int("TORCH_NUM_THREADS", 2)
 DEFAULT_YOLO_IMGSZ = _env_positive_int("YOLO_IMGSZ", 416)
 DEFAULT_MAX_OUTPUT_WIDTH = _env_positive_int("MAX_OUTPUT_WIDTH", 768)
 DEFAULT_MAX_DETECTION_FRAMES = _env_nonneg_int("MAX_DETECTION_FRAMES", 0)
-DEFAULT_FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "veryfast").strip() or "veryfast"
+DEFAULT_FFMPEG_PRESET = os.getenv("FFMPEG_PRESET", "ultrafast").strip() or "ultrafast"
 DEFAULT_FFMPEG_THREADS = _env_positive_int("FFMPEG_THREADS", 1)
 DEFAULT_FFMPEG_TIMEOUT_SECONDS = _env_positive_int("FFMPEG_TIMEOUT_SECONDS", 300)
 DEFAULT_GC_INTERVAL = _env_positive_int("DETECTOR_GC_INTERVAL", 25)
@@ -195,7 +195,7 @@ def transcode_to_h264(
 ) -> Path:
     """Transcode a video to browser-compatible H.264 MP4 (yuv420p + faststart)."""
     ffmpeg_bin = _resolve_ffmpeg()
-    ffmpeg_preset = (preset or DEFAULT_FFMPEG_PRESET).strip() or "veryfast"
+    ffmpeg_preset = (preset or os.getenv("FFMPEG_PRESET", DEFAULT_FFMPEG_PRESET)).strip() or "ultrafast"
     ffmpeg_threads = str(threads if (threads and threads > 0) else DEFAULT_FFMPEG_THREADS)
     cmd = [
         ffmpeg_bin,

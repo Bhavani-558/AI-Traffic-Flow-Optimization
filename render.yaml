@@ -42,7 +42,7 @@ services:
       - key: OPENBLAS_NUM_THREADS
         value: "1"
       - key: FFMPEG_PRESET
-        value: veryfast
+        value: ultrafast
       - key: FFMPEG_THREADS
         value: "1"
 

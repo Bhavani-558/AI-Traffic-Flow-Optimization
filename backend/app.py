@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Literal, Optional
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -534,18 +535,8 @@ def run_vehicle_detection(
     }
 
 
-@app.get("/api/vehicle-detection/status/{job_id}")
-def get_vehicle_detection_status(job_id: str):
-    """Return status, progress percentage, error details, or final summary for a job."""
-    if not _JOB_ID_PATTERN.match(job_id):
-        raise HTTPException(status_code=400, detail="Invalid job_id format.")
-
-    with _JOBS_LOCK:
-        job = _DETECTION_JOBS.get(job_id)
-        if job is not None:
-            return dict(job)
-
-    # Disk fallback if results exist from a prior server run
+def _load_completed_job_status_from_disk(job_id: str) -> Optional[Dict[str, Any]]:
+    """Load completed job status from summary.json on disk without holding _JOBS_LOCK."""
     disk_dir = (job_outputs_dir / job_id).resolve()
     summary_file = disk_dir / "summary.json"
     if disk_dir.parent == job_outputs_dir.resolve() and summary_file.is_file():
@@ -571,6 +562,24 @@ def get_vehicle_detection_status(job_id: str):
             "counts_csv_url": f"/detection_output/{job_id}/counts.csv",
             "summary_json_url": f"/detection_output/{job_id}/summary.json",
         }
+    return None
+
+
+@app.get("/api/vehicle-detection/status/{job_id}")
+async def get_vehicle_detection_status(job_id: str):
+    """Return status, progress percentage, error details, or final summary for a job."""
+    if not _JOB_ID_PATTERN.match(job_id):
+        raise HTTPException(status_code=400, detail="Invalid job_id format.")
+
+    with _JOBS_LOCK:
+        job = _DETECTION_JOBS.get(job_id)
+        if job is not None:
+            return dict(job)
+
+    # Offload blocking disk fallback I/O to threadpool without holding _JOBS_LOCK.
+    disk_job = await run_in_threadpool(_load_completed_job_status_from_disk, job_id)
+    if disk_job is not None:
+        return disk_job
 
     raise HTTPException(status_code=404, detail=f"Vehicle detection job '{job_id}' not found.")
 

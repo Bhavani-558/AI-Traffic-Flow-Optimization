@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import shutil
 import subprocess
@@ -28,10 +29,12 @@ from backend.app import (  # noqa: E402
     _JOBS_LOCK,
     _run_detection_job,
     app,
+    get_vehicle_detection_status,
     job_outputs_dir,
     sample_videos_dir,
 )
 from src.vehicle_detection.detector import (  # noqa: E402
+    DEFAULT_FFMPEG_PRESET,
     DEFAULT_FFMPEG_TIMEOUT_SECONDS,
     DEFAULT_MAX_DETECTION_FRAMES,
     DEFAULT_MODEL_PATH,
@@ -540,6 +543,36 @@ class VehicleDetectionAPITests(unittest.TestCase):
                 self.assertEqual(status_data["summary"]["video_info"]["total_frames"], exp_count)
                 self.assertTrue((job_outputs_dir / job_id / "annotated.mp4").is_file())
                 self.assertTrue((job_outputs_dir / job_id / "counts.csv").is_file())
+
+    def test_ultrafast_ffmpeg_preset_and_async_status_endpoint(self) -> None:
+        self.assertEqual(DEFAULT_FFMPEG_PRESET, "ultrafast")
+        self.assertTrue(inspect.iscoroutinefunction(get_vehicle_detection_status))
+
+        render_cfg = yaml.safe_load((PROJECT_ROOT / "render.yaml").read_text(encoding="utf-8"))
+        backend_svc = next(s for s in render_cfg["services"] if s["name"] == "ai-traffic-backend")
+        env_map = {item["key"]: item.get("value") for item in backend_svc["envVars"]}
+        self.assertEqual(env_map.get("FFMPEG_PRESET"), "ultrafast")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_mp4 = Path(tmpdir) / "raw.mp4"
+            out_mp4 = Path(tmpdir) / "annotated.mp4"
+            in_mp4.write_bytes(b"0")
+            captured_cmds: list[list[str]] = []
+
+            def fake_run_ffmpeg(cmd, output_path, label, timeout_seconds=None):
+                captured_cmds.append(list(cmd))
+                return output_path
+
+            with patch("src.vehicle_detection.detector._run_ffmpeg", side_effect=fake_run_ffmpeg):
+                transcode_to_h264(in_mp4, out_mp4)
+
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertEqual(cmd[cmd.index("-preset") + 1], "ultrafast")
+            self.assertEqual(cmd[cmd.index("-crf") + 1], "23")
+            self.assertEqual(cmd[cmd.index("-pix_fmt") + 1], "yuv420p")
+            self.assertEqual(cmd[cmd.index("-movflags") + 1], "+faststart")
+            self.assertIn("-threads", cmd)
 
 
 if __name__ == "__main__":
