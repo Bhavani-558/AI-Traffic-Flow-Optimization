@@ -153,13 +153,19 @@ flowchart LR
 
 ## Current Status and Future Scope
 
-### Current Scope & Limitations
-- **Prototype Views:** The **Signal Control** (`/signal-control`) and **Simulation** (`/simulation`) pages are early UI prototypes that fetch `GET /api/metrics` and pretty-print raw JSON locally (`404` on Render where local `results/` artifacts are excluded), alongside the standalone prototype script `src/signal_control/adaptive_signal.py`.
-- **No Physical Signal Hardware Control:** The system does not connect to, actuate, or execute closed-loop adaptive timing on physical traffic signal controllers.
-- **No Video-Based Speed Estimation:** Video analysis computes multi-class detections and unique vehicle counts only; real-time road speed and congestion levels come strictly from live TomTom telemetry when road coordinates are provided.
-- **No Predictive Traffic Control:** Future demand forecasting and multi-approach intersection control are not implemented in production.
+### Implementation Status & Future Scope
 
-### Future Work
-- Build interactive adaptive signal timing visualizations and multi-approach intersection simulation views connected to live analytics data.
-- Research short-term traffic congestion prediction using historical detection job records paired with corridor telemetry.
-- Add persistent database and cloud object storage so uploaded videos, job artifacts, and analytics history survive Render Free container restarts.
+**Current Implementation**
+- AI-powered multi-class vehicle detection using a fine-tuned YOLO11s model.
+- Vehicle tracking and unique vehicle counting.
+- Automated traffic video analysis with annotated video generation.
+- Location-based traffic monitoring using TomTom Traffic Flow data.
+- Interactive map-based interface with traffic analytics and visualizations.
+- Initial signal-control and traffic simulation prototypes.
+
+**Future Enhancements**
+- Advanced adaptive traffic signal optimization.
+- Predictive traffic congestion analysis.
+- Multi-intersection traffic coordination.
+- Integration with physical traffic signal controllers.
+- Real-time vehicle speed estimation and advanced traffic analytics.
