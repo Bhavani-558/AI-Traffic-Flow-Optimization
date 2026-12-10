@@ -8,7 +8,7 @@ An end-to-end urban traffic monitoring and analytics platform combining a fine-t
 - **Backend API:** https://ai-traffic-backend-rpyf.onrender.com
 - **Swagger API Docs:** https://ai-traffic-backend-rpyf.onrender.com/docs
 
-*(Hosted on Render Free via `render.yaml` and `Dockerfile`; initial backend requests after inactivity may take 30–60 seconds during cold start.)*
+
 
 ## Problem Statement & Proposed Solution
 
